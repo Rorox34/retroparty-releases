@@ -1,0 +1,431 @@
+diff --git a/Source/Core/DolphinQt/Main.cpp b/Source/Core/DolphinQt/Main.cpp
+index 7f8f9b9..df91830 100644
+--- a/Source/Core/DolphinQt/Main.cpp
++++ b/Source/Core/DolphinQt/Main.cpp
+@@ -216,7 +216,15 @@ int main(int argc, char* argv[])
+ 
+   std::unique_ptr<BootParameters> boot;
+   bool game_specified = false;
+-  if (options.is_set("exec"))
++  // RetroParty: with --netplay_host/--netplay_join, --exec names the NetPlay game instead of booting.
++  const bool retroparty_netplay = options.is_set("netplay_host") || options.is_set("netplay_join");
++  std::string retroparty_netplay_game;
++  if (retroparty_netplay)
++  {
++    if (options.is_set("exec"))
++      retroparty_netplay_game = options.all("exec").front();
++  }
++  else if (options.is_set("exec"))
+   {
+     const std::list<std::string> paths_list = options.all("exec");
+     const std::vector<std::string> paths{std::make_move_iterator(std::begin(paths_list)),
+@@ -278,6 +286,13 @@ int main(int argc, char* argv[])
+     MainWindow win{Core::System::GetInstance(), std::move(boot),
+                    static_cast<const char*>(options.get("movie"))};
+ 
++    if (retroparty_netplay)
++    {
++      win.RetroPartyNetPlay(options.is_set("netplay_host"), retroparty_netplay_game,
++                            static_cast<int>(options.get("netplay_autostart")),
++                            static_cast<const char*>(options.get("netplay_ports")));
++    }
++
+ #if defined(USE_ANALYTICS) && USE_ANALYTICS
+     if (!Config::Get(Config::MAIN_ANALYTICS_PERMISSION_ASKED))
+     {
+diff --git a/Source/Core/DolphinQt/MainWindow.cpp b/Source/Core/DolphinQt/MainWindow.cpp
+index 688ae6f..305567d 100644
+--- a/Source/Core/DolphinQt/MainWindow.cpp
++++ b/Source/Core/DolphinQt/MainWindow.cpp
+@@ -15,12 +15,15 @@
+ #include <QMimeData>
+ #include <QStackedWidget>
+ #include <QStyleHints>
++#include <QTimer>
+ #include <QVBoxLayout>
+ #include <QWindow>
+ 
+ #include <fmt/format.h>
+ 
++#include <filesystem>
+ #include <future>
++#include <memory>
+ #include <optional>
+ #include <utility>
+ #include <variant>
+@@ -38,6 +41,7 @@
+ #include "Common/Config/Config.h"
+ #include "Common/FileUtil.h"
+ #include "Common/ScopeGuard.h"
++#include "Common/StringUtil.h"
+ #include "Common/Version.h"
+ #include "Common/WindowSystemInfo.h"
+ 
+@@ -116,6 +120,7 @@
+ #include "DolphinQt/RenderWidget.h"
+ #include "DolphinQt/ResourcePackManager.h"
+ #include "DolphinQt/Resources.h"
++#include "DolphinQt/RetroPartyEvents.h"
+ #include "DolphinQt/RiivolutionBootWidget.h"
+ #include "DolphinQt/SearchBar.h"
+ #include "DolphinQt/Settings.h"
+@@ -1755,6 +1760,46 @@ bool MainWindow::NetPlayHost(const UICommon::GameFile& game)
+   return NetPlayJoin();
+ }
+ 
++void MainWindow::RetroPartyNetPlay(bool host, const std::string& game_path,
++                                   int autostart_players, const std::string& port_nicknames)
++{
++  m_netplay_dialog->SetRetroPartyAutoStart(host ? autostart_players : 0);
++  if (host && !port_nicknames.empty())
++    m_netplay_dialog->SetRetroPartyPorts(SplitString(port_nicknames, ','));
++  const bool need_game = host || !game_path.empty();
++  // The game list is filled asynchronously; NetPlay needs the game in it on every side.
++  // ponytail: polls every 250 ms (max 2 min); a GameTracker signal would avoid polling.
++  auto* const timer = new QTimer(this);
++  auto tries = std::make_shared<int>(0);
++  connect(timer, &QTimer::timeout, this, [this, timer, tries, host, game_path, need_game] {
++    std::shared_ptr<const UICommon::GameFile> game;
++    const auto& model = m_game_list->GetGameListModel();
++    for (int i = 0; need_game && !game && i < model.rowCount(QModelIndex()); i++)
++    {
++      auto file = model.GetGameFile(i);
++      std::error_code ec;
++      if (std::filesystem::equivalent(StringToPath(file->GetFilePath()), StringToPath(game_path),
++                                      ec))
++        game = std::move(file);
++    }
++    if (need_game && !game && ++*tries < 480)
++      return;
++
++    timer->stop();
++    timer->deleteLater();
++    if (need_game && !game)
++    {
++      RetroParty::Event(R"({"event":"error","code":"game_not_in_list"})");
++      return;
++    }
++    RetroParty::Event(host ? R"({"event":"hosting"})" : R"({"event":"joining"})");
++    if (!(host ? NetPlayHost(*game) : NetPlayJoin()))
++      RetroParty::Event(host ? R"({"event":"error","code":"host_failed"})" :
++                               R"({"event":"error","code":"join_failed"})");
++  });
++  timer->start(250);
++}
++
+ void MainWindow::NetPlayQuit()
+ {
+   Settings::Instance().ResetNetPlayClient();
+diff --git a/Source/Core/DolphinQt/MainWindow.h b/Source/Core/DolphinQt/MainWindow.h
+index 93490ea..771904a 100644
+--- a/Source/Core/DolphinQt/MainWindow.h
++++ b/Source/Core/DolphinQt/MainWindow.h
+@@ -90,6 +90,11 @@ public:
+ 
+   WindowSystemInfo GetWindowSystemInfo() const;
+ 
++  // RetroParty: host (game_path required) or join (game_path optional) once the game list has
++  // scanned game_path, without user interaction.
++  void RetroPartyNetPlay(bool host, const std::string& game_path, int autostart_players,
++                         const std::string& port_nicknames);
++
+   bool eventFilter(QObject* object, QEvent* event) override;
+   QMenu* createPopupMenu() override;
+ 
+diff --git a/Source/Core/DolphinQt/NetPlay/NetPlayDialog.cpp b/Source/Core/DolphinQt/NetPlay/NetPlayDialog.cpp
+index c4ebae4..77e0a15 100644
+--- a/Source/Core/DolphinQt/NetPlay/NetPlayDialog.cpp
++++ b/Source/Core/DolphinQt/NetPlay/NetPlayDialog.cpp
+@@ -23,6 +23,7 @@
+ #include <QTextBrowser>
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <utility>
+ 
+ #ifdef HAS_LIBMGBA
+@@ -57,6 +58,7 @@
+ #include "DolphinQt/QtUtils/QueueOnObject.h"
+ #include "DolphinQt/QtUtils/RunOnObject.h"
+ #include "DolphinQt/Resources.h"
++#include "DolphinQt/RetroPartyEvents.h"
+ #include "DolphinQt/Settings.h"
+ #include "DolphinQt/Settings/GameCubePane.h"
+ 
+@@ -508,6 +510,8 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
+   m_buffer_size = 0;
+   m_old_player_count = 0;
+ 
++  m_retroparty_last_players.clear();
++  m_retroparty_last_host.clear();
+   m_room_box->clear();
+   m_chat_edit->clear();
+   m_chat_type_edit->clear();
+@@ -685,6 +689,8 @@ void NetPlayDialog::UpdateGUI()
+     m_old_player_count = m_player_count;
+   }
+ 
++  RetroPartyReport(players);
++
+   if (!server)
+     return;
+ 
+@@ -756,6 +762,95 @@ void NetPlayDialog::UpdateGUI()
+   }
+ }
+ 
++// RetroParty: report how to reach the session and who is in it; auto-start when everyone is ready.
++void NetPlayDialog::RetroPartyReport(const std::vector<const NetPlay::Player*>& players)
++{
++  const auto client = Settings::Instance().GetNetPlayClient();
++  const auto server = Settings::Instance().GetNetPlayServer();
++
++  if (server)
++  {
++    std::string host;
++    if (!m_use_traversal)
++      host = fmt::format(R"({{"event":"host","port":{}}})", server->GetPort());
++    else if (Common::g_TraversalClient &&
++             Common::g_TraversalClient->GetState() == Common::TraversalClient::State::Connected)
++    {
++      const auto id = Common::g_TraversalClient->GetHostID();
++      const std::string code(id.data(), strnlen(id.data(), id.size()));
++      host = fmt::format(R"({{"event":"host","code":{}}})", RetroParty::Json(code));
++    }
++    if (!host.empty() && host != m_retroparty_last_host)
++    {
++      RetroParty::Event(host);
++      m_retroparty_last_host = std::move(host);
++    }
++  }
++
++  // Fixed seats: port N belongs to the Nth nickname, whatever the connection order.
++  bool seats_filled = true;
++  if (server && !m_retroparty_ports.empty())
++  {
++    NetPlay::PadMappingArray pads{};
++    for (size_t port = 0; port < pads.size() && port < m_retroparty_ports.size(); port++)
++    {
++      const std::string& nick = m_retroparty_ports[port];
++      if (nick.empty())
++        continue;
++      const auto it = std::ranges::find(players, nick, &NetPlay::Player::name);
++      if (it != players.end())
++        pads[port] = (*it)->pid;
++      else
++        seats_filled = false;
++    }
++    if (pads != server->GetPadMapping())
++      server->SetPadMapping(pads);
++    if (server->GetWiimoteMapping() != NetPlay::PadMappingArray{})
++      server->SetWiimoteMapping({});
++  }
++
++  static const std::map<NetPlay::SyncIdentifierComparison, const char*> status_names{
++      {NetPlay::SyncIdentifierComparison::SameGame, "ok"},
++      {NetPlay::SyncIdentifierComparison::DifferentHash, "wrong_hash"},
++      {NetPlay::SyncIdentifierComparison::DifferentDiscNumber, "wrong_disc"},
++      {NetPlay::SyncIdentifierComparison::DifferentRevision, "wrong_revision"},
++      {NetPlay::SyncIdentifierComparison::DifferentRegion, "wrong_region"},
++      {NetPlay::SyncIdentifierComparison::DifferentGame, "not_found"},
++  };
++  bool all_ok = true;
++  std::string json = R"({"event":"players","players":[)";
++  for (size_t i = 0; i < players.size(); i++)
++  {
++    const auto* p = players[i];
++    const auto it = status_names.find(p->game_status);
++    all_ok &= p->game_status == NetPlay::SyncIdentifierComparison::SameGame;
++    json += fmt::format(
++        R"({}{{"pid":{},"name":{},"game":"{}","ports":{},"revision":{}}})", i ? "," : "",
++        static_cast<int>(p->pid), RetroParty::Json(p->name),
++        it != status_names.end() ? it->second : "unknown",
++        RetroParty::Json(NetPlay::GetPlayerMappingString(p->pid, client->GetPadMapping(),
++                                                         client->GetGBAConfig(),
++                                                         client->GetWiimoteMapping())),
++        RetroParty::Json(p->revision));
++  }
++  json += "]}";
++  if (json != m_retroparty_last_players)
++  {
++    RetroParty::Event(json);
++    m_retroparty_last_players = std::move(json);
++  }
++
++  if (server && m_retroparty_autostart > 0 &&
++      static_cast<int>(players.size()) >= m_retroparty_autostart && all_ok && seats_filled &&
++      m_start_button->isEnabled() && FindGameFile(m_current_game_identifier))
++  {
++    m_retroparty_autostart = 0;
++    RetroParty::Event(R"({"event":"autostart"})");
++    if (server->RequestStartGame())
++      SetOptionsEnabled(false);
++  }
++}
++
+ // NetPlayUI methods
+ 
+ void NetPlayDialog::BootGame(const std::string& filename,
+@@ -863,6 +958,7 @@ void NetPlayDialog::SetOptionsEnabled(bool enabled)
+ 
+ void NetPlayDialog::OnMsgStartGame()
+ {
++  RetroParty::Event(R"({"event":"game_started"})");
+   DisplayMessage(tr("Started game"), "green");
+ 
+   g_netplay_chat_ui =
+@@ -889,6 +985,7 @@ void NetPlayDialog::OnMsgStartGame()
+ 
+ void NetPlayDialog::OnMsgStopGame()
+ {
++  RetroParty::Event(R"({"event":"game_stopped"})");
+   g_netplay_chat_ui.reset();
+   g_netplay_golf_ui.reset();
+   QueueOnObject(this, [this] { UpdateDiscordPresence(); });
+@@ -960,6 +1057,8 @@ void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
+ 
+ void NetPlayDialog::OnDesync(u32 frame, const std::string& player)
+ {
++  RetroParty::Event(fmt::format(R"({{"event":"desync","frame":{},"player":{}}})", frame,
++                                RetroParty::Json(player)));
+   DisplayMessage(tr("Possible desync detected: %1 might have desynced at frame %2")
+                      .arg(QString::fromStdString(player), QString::number(frame)),
+                  "red", OSD::Duration::VERY_LONG);
+@@ -967,11 +1066,14 @@ void NetPlayDialog::OnDesync(u32 frame, const std::string& player)
+ 
+ void NetPlayDialog::OnConnectionLost()
+ {
++  RetroParty::Event(R"({"event":"error","code":"connection_lost"})");
+   DisplayMessage(tr("Lost connection to NetPlay server..."), "red");
+ }
+ 
+ void NetPlayDialog::OnConnectionError(const std::string& message)
+ {
++  RetroParty::Event(fmt::format(R"({{"event":"error","code":"connection_error","message":{}}})",
++                                RetroParty::Json(message)));
+   QueueOnObject(this, [this, message] {
+     ModalMessageBox::critical(this, tr("Error"),
+                               tr("Failed to connect to server: %1").arg(tr(message.c_str())));
+@@ -980,6 +1082,8 @@ void NetPlayDialog::OnConnectionError(const std::string& message)
+ 
+ void NetPlayDialog::OnTraversalError(Common::TraversalClient::FailureReason error)
+ {
++  RetroParty::Event(fmt::format(R"({{"event":"error","code":"traversal","reason":{}}})",
++                                static_cast<int>(error)));
+   QueueOnObject(this, [this, error] {
+     switch (error)
+     {
+@@ -1008,6 +1112,7 @@ void NetPlayDialog::OnTraversalStateChanged(Common::TraversalClient::State state
+   case Common::TraversalClient::State::Connected:
+   case Common::TraversalClient::State::Failure:
+     UpdateDiscordPresence();
++    Update();  // RetroParty: report the host code as soon as it is known
+     break;
+   default:
+     break;
+diff --git a/Source/Core/DolphinQt/NetPlay/NetPlayDialog.h b/Source/Core/DolphinQt/NetPlay/NetPlayDialog.h
+index 54cc111..b4a0b6e 100644
+--- a/Source/Core/DolphinQt/NetPlay/NetPlayDialog.h
++++ b/Source/Core/DolphinQt/NetPlay/NetPlayDialog.h
+@@ -99,6 +99,14 @@ public:
+ 
+   void SetHostWiiSyncData(std::vector<u64> titles, std::string redirect_folder) override;
+ 
++  // RetroParty: host starts automatically once this many players have the game (0 = off).
++  void SetRetroPartyAutoStart(int players) { m_retroparty_autostart = players; }
++  // RetroParty: GameCube port N goes to the Nth nickname; Wii Remotes stay unmapped.
++  void SetRetroPartyPorts(std::vector<std::string> nicknames)
++  {
++    m_retroparty_ports = std::move(nicknames);
++  }
++
+ signals:
+   void Stop();
+ 
+@@ -179,6 +187,12 @@ private:
+   int m_player_count = 0;
+   int m_old_player_count = 0;
+   bool m_host_input_authority = false;
++  int m_retroparty_autostart = 0;
++  std::vector<std::string> m_retroparty_ports;
++  std::string m_retroparty_last_players;
++  std::string m_retroparty_last_host;
++
++  void RetroPartyReport(const std::vector<const NetPlay::Player*>& players);
+ 
+   StartGameCallback m_start_game_callback;
+ };
+diff --git a/Source/Core/DolphinQt/RetroPartyEvents.h b/Source/Core/DolphinQt/RetroPartyEvents.h
+new file mode 100644
+index 0000000..ce5a42e
+--- /dev/null
++++ b/Source/Core/DolphinQt/RetroPartyEvents.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 RetroParty
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// RetroParty: machine-readable NetPlay events on stdout, one JSON object per line,
++// prefixed with "RETROPARTY ". Consumed by the RetroParty launcher.
++
++#pragma once
++
++#include <cstdio>
++#include <string>
++#include <string_view>
++
++#include <fmt/format.h>
++
++namespace RetroParty
++{
++inline std::string Json(std::string_view s)
++{
++  std::string out = "\"";
++  for (const char c : s)
++  {
++    if (c == '"' || c == '\\')
++      out += {'\\', c};
++    else if (static_cast<unsigned char>(c) < 0x20)
++      out += fmt::format("\\u{:04x}", c);
++    else
++      out += c;
++  }
++  return out + '"';
++}
++
++inline void Event(std::string_view json)
++{
++  std::fprintf(stdout, "RETROPARTY %.*s\n", static_cast<int>(json.size()), json.data());
++  std::fflush(stdout);
++}
++}  // namespace RetroParty
+diff --git a/Source/Core/UICommon/CommandLineParse.cpp b/Source/Core/UICommon/CommandLineParse.cpp
+index 6b85545..7315ac3 100644
+--- a/Source/Core/UICommon/CommandLineParse.cpp
++++ b/Source/Core/UICommon/CommandLineParse.cpp
+@@ -115,6 +115,26 @@ std::unique_ptr<optparse::OptionParser> CreateParser(ParserOptions options)
+         .action("store_true")
+         .help("Run Dolphin without the user interface (Requires --exec or --nand-title)");
+     parser->add_option("-c", "--confirm").action("store_true").help("Set Confirm on Stop");
++    // RetroParty: NetPlay without GUI interaction. Connection settings come from the NetPlay
++    // config section (TraversalChoice, HostCode, Address, ports, Nickname).
++    parser->add_option("--netplay_host")
++        .action("store_true")
++        .help("Host a NetPlay session for the --exec game");
++    parser->add_option("--netplay_join")
++        .action("store_true")
++        .help("Join the NetPlay session set in config; --exec waits for that game in the list");
++    parser->add_option("--netplay_autostart")
++        .action("store")
++        .type("int")
++        .metavar("<players>")
++        .help("When hosting, start once this many players have the game");
++    parser->set_defaults("netplay_autostart", "0");
++    parser->add_option("--netplay_ports")
++        .action("store")
++        .metavar("<nick1,nick2,...>")
++        .help("When hosting, give GameCube port N to the Nth nickname (empty = unused); "
++              "Wii Remotes are left unmapped");
++    parser->set_defaults("netplay_ports", "");
+   }
+ 
+   parser->set_defaults("video_backend", "");
